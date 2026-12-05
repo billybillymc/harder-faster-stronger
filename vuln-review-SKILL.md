@@ -20,17 +20,30 @@ regression-check items from past findings. If none exists, reconstruct those
 facts by asking/inspecting, and write one at the end of the run.
 
 Tools live in `C:\side\harder-faster-stronger` (stdlib-only, run with
-`python -I`; see its README). Steps 1–3 are independent: run them in parallel.
+`python -I`; see its README). **Steps 0, 1 and 3 are one command per target:**
+
+```
+python -I scan.py <target-root> --out <reports-dir>/scan-YYYY-MM-DD-<target>.json \
+       --baseline <previous scan json if any>
+```
+
+It emits unified JSON (stack discovery + dependency CVEs + pattern + secret
+findings, each with a stable fingerprint) and, with `--baseline`, a
+new/resolved/still-open diff. Accepted risks live in the target's
+`.scanignore.json` (fingerprint + reason) — review the suppressed list each
+run rather than re-litigating it. Steps 2 and 3b run in parallel with it.
 
 ## 0. Stack discovery
 
-Identify per target: languages, frameworks, package manifests, entry points,
-Dockerfiles/base images, web-server configs (nginx/apache), CI config.
-This drives which scans, advisories and agent briefs apply.
+`scan.py` output's `stack` section: languages, frameworks, manifests,
+Dockerfile base images, web configs, CI. This drives which advisories to
+check (step 2) and which agent briefs apply (step 4). `--discover-only`
+gives just this.
 
 ## 1. Dependency CVE scan
 
-- `python -I osv_scan.py <target-root>` — auto-discovers manifests
+- Included in `scan.py` (source `dependency` in the unified JSON); standalone:
+  `python -I osv_scan.py <target-root>` — auto-discovers manifests
   (requirements/poetry/Pipfile, package-lock/yarn, composer.lock,
   Gemfile.lock, go.mod, Cargo.lock) and queries OSV.dev across ecosystems.
 - Where the native auditor exists and the toolchain is installed, also run it
@@ -53,13 +66,19 @@ flag them for a server-side check rather than guessing.
 
 ## 3. Automated code scans
 
-- `python -I pattern_scan.py <target-root>` — heuristic grep for the
-  recurring bug classes: spoofable X-Forwarded-For/client-IP trust, JWT/OAuth
-  credentials decoded without verification, SQL interpolation, XSS sinks,
-  command injection, insecure deserialization, SSRF, disabled TLS, weak
-  hashing, wildcard CORS, debug mode.
-- `python -I secret_scan.py <target-root>` — committed credentials
+- Included in `scan.py` (sources `pattern` and `secret`): spoofable
+  X-Forwarded-For/client-IP trust, JWT/OAuth credentials decoded without
+  verification, SQL interpolation, XSS sinks, command injection, insecure
+  deserialization, SSRF, open redirects, disabled TLS, weak hashing, wildcard
+  CORS, debug mode, Dockerfile and nginx config issues; committed credentials
   (key formats, connection strings, hardcoded assignments, .env files).
+  Standalone: `pattern_scan.py` / `secret_scan.py`, each with `--json`.
+
+**3b. Deployed-posture probe** — for each *live* site in scope that the user
+operates (never a third party): `python -I site_probe.py <https://site> --json`
+— security headers (HSTS, CSP enforcement), cookie flags, CORS reflection,
+exposed `.git`/`.env`, http→https redirect. This checks the deployed config
+the repos can't show; pair it with the server-side version check from step 2.
 
 Treat output as leads: verify reachability before a finding goes in the
 report, and feed confirmed hot spots to the step-4 agents.
@@ -110,8 +129,10 @@ dir per project notes; default `security-reports/` beside the targets):
 executive summary, dependency CVEs, latest advisories vs pins, code findings
 by severity, prioritized fix list. **Diff against the newest previous report
 in that folder**: what's new, what's resolved, what's still open (its
-remediation log is the baseline). Update `SECURITY-NOTES.md` with any new
-ground truth and regression-check items.
+remediation log is the baseline) — `scan.py --baseline` computes the
+machine-findings part. Keep each run's scan JSON beside the report; it is the
+next run's `--baseline`. Update `SECURITY-NOTES.md` with any new ground truth
+and regression-check items.
 
 Report only — fixes are a separate decision. When fixing: changes a consumer
 depends on deploy in dependency order (e.g. client-side change before the API

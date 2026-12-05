@@ -2,10 +2,13 @@
 """Heuristic code-level security pattern scan. Stdlib only (run with python -I).
 
 Usage:
-    python -I pattern_scan.py <repo-root> [--json] [--min-severity LEVEL] [--rules]
+    python -I pattern_scan.py <repo-root> [--json] [--min-severity LEVEL]
+                                          [--fail-on LEVEL] [--rules]
 
-Greps the tree for known-dangerous patterns in Python, PHP and JS/TS and
-reports file:line findings with severity and advice. These are leads, not
+Greps the tree for known-dangerous patterns in Python, PHP, JS/TS,
+Dockerfiles and nginx confs and reports file:line findings with severity,
+advice and a stable fingerprint (for diffing runs). --fail-on HIGH exits 1
+if any finding at that severity or above exists (CI/agent gating). These are leads, not
 verdicts: verify reachability before reporting a finding onward. Designed to
 catch the recurring classes of real-world bugs:
 
@@ -20,6 +23,7 @@ catch the recurring classes of real-world bugs:
 Skips node_modules/vendor/venv/dist/.git and minified files. Findings in
 test paths are tagged [test].
 """
+import hashlib
 import json
 import re
 import sys
@@ -35,6 +39,8 @@ PY = (".py",)
 PHP = (".php", ".phtml", ".inc")
 JS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue", ".svelte")
 ANY = PY + PHP + JS
+DOCKER = ("<dockerfile>",)   # matched by filename, not suffix
+NGINX = ("<nginx-conf>",)    # *.conf files
 
 SKIP_DIRS = {
     ".git", "node_modules", "vendor", "venv", ".venv", "env", "__pycache__",
@@ -237,6 +243,44 @@ RULES = [
       r'tempfile\.mktemp\s*\(',
       "tempfile.mktemp (race-prone)",
       "Use NamedTemporaryFile / mkstemp."),
+    R("REDIRECT-PY", "MEDIUM", PY,
+      r'redirect\s*\(\s*request\.(args|GET|POST|values|query_params|form)',
+      "Redirect target taken from request data (open redirect)",
+      "Validate against an allowlist, or allow relative paths only."),
+
+    # ---- Dockerfile ------------------------------------------------------
+    R("DOCKER-CURL-SH", "HIGH", DOCKER,
+      r'(curl|wget)\b[^|;&]*\|\s*(ba|z|da)?sh\b',
+      "Download piped straight into a shell",
+      "Supply-chain risk: pin the artifact and verify a checksum before running it."),
+    R("DOCKER-SECRET-ENV", "MEDIUM", DOCKER,
+      r'^\s*(ENV|ARG)\s+\w*(PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY)\w*\s*=?\s*\S',
+      "Secret baked into image layers via ENV/ARG",
+      "ENV/ARG values persist in image history. Inject at runtime or use "
+      "BuildKit secret mounts."),
+    R("DOCKER-UNPINNED", "LOW", DOCKER,
+      r'^\s*FROM\s+\S+:latest\b|^\s*FROM\s+[^\s:@$]+(\s+AS\s+\w+)?\s*$',
+      "Unpinned base image (no tag / :latest)",
+      "Pin a version tag (ideally a digest) so rebuilds are reproducible and "
+      "CVE checks have a target. (A bare stage-name reference is a false positive.)"),
+    R("DOCKER-ADD-URL", "MEDIUM", DOCKER,
+      r'^\s*ADD\s+https?://',
+      "ADD from a remote URL (no integrity check)",
+      "Fetch with checksum verification (curl + sha256sum -c) instead."),
+
+    # ---- nginx -----------------------------------------------------------
+    R("NGINX-AUTOINDEX", "MEDIUM", NGINX,
+      r'\bautoindex\s+on\b',
+      "Directory listing enabled",
+      "Exposes file inventory (backups, dotfiles). Turn off unless intended."),
+    R("NGINX-WEAK-TLS", "HIGH", NGINX,
+      r'ssl_protocols[^;]*\b(SSLv2|SSLv3|TLSv1\.1|TLSv1(?![\d.]))',
+      "Legacy SSL/TLS protocol enabled",
+      "Allow only TLSv1.2 and TLSv1.3."),
+    R("NGINX-TOKENS", "LOW", NGINX,
+      r'\bserver_tokens\s+on\b',
+      "Server version disclosure enabled",
+      "Set server_tokens off."),
 ]
 
 
@@ -266,6 +310,17 @@ def is_test_path(rel):
             or "__mocks__" in low or "/spec/" in "/" + low.replace("\\", "/") + "/")
 
 
+def classify(path):
+    """File-type keys this path matches: its suffix plus special name-based kinds."""
+    keys = [path.suffix.lower()]
+    name = path.name.lower()
+    if name.startswith("dockerfile") or name.endswith(".dockerfile"):
+        keys.append("<dockerfile>")
+    if name.endswith(".conf"):
+        keys.append("<nginx-conf>")
+    return keys
+
+
 def scan(root):
     findings = []
     rules_by_ext = {}
@@ -274,7 +329,9 @@ def scan(root):
             rules_by_ext.setdefault(ext, []).append(rule)
 
     for path in iter_files(root):
-        rules = rules_by_ext.get(path.suffix.lower())
+        rules = []
+        for key in classify(path):
+            rules.extend(rules_by_ext.get(key, []))
         if not rules:
             continue
         try:
@@ -305,6 +362,15 @@ def scan(root):
                     "test": tag_test,
                 })
     findings.sort(key=lambda f: (SEV_ORDER[f["severity"]], f["file"], f["line"]))
+    # Stable fingerprints (rule + file + code, line-independent so findings
+    # survive unrelated edits); duplicates get an occurrence counter.
+    seen = {}
+    for f in findings:
+        base = f"{f['rule']}|{f['file']}|{f['code']}"
+        seen[base] = seen.get(base, 0) + 1
+        if seen[base] > 1:
+            base += f"|{seen[base]}"
+        f["fingerprint"] = hashlib.sha1(base.encode()).hexdigest()[:12]
     return findings
 
 
@@ -316,9 +382,16 @@ def main():
         return
     as_json = "--json" in argv
     min_sev = "LOW"
+    fail_on = None
     if "--min-severity" in argv:
         min_sev = argv[argv.index("--min-severity") + 1].upper()
-    paths = [a for a in argv if not a.startswith("--") and a != min_sev]
+    if "--fail-on" in argv:
+        fail_on = argv[argv.index("--fail-on") + 1].upper()
+    opt_values = set()
+    for opt in ("--min-severity", "--fail-on"):
+        if opt in argv:
+            opt_values.add(argv[argv.index(opt) + 1])
+    paths = [a for a in argv if not a.startswith("--") and a not in opt_values]
     if not paths:
         print(__doc__, file=sys.stderr)
         sys.exit(2)
@@ -343,6 +416,11 @@ def main():
         summary = ", ".join(f"{counts.get(s, 0)} {s.lower()}" for s in SEV_ORDER if counts.get(s))
         print(f"\n# {len(findings)} finding(s): {summary or 'none'}", file=sys.stderr)
         print("# Heuristics only - verify reachability before reporting onward.", file=sys.stderr)
+
+    if fail_on and any(
+        SEV_ORDER[f["severity"]] <= SEV_ORDER.get(fail_on, 0) for f in findings
+    ):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

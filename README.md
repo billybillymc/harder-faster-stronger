@@ -27,10 +27,45 @@ mechanics, regression-check items, reports dir).
 
 Steps: project notes → stack discovery → **(1)** dependency CVE scan →
 **(2)** latest-advisory web check → **(3)** pattern + secret scans →
-**(4)** parallel read-only review agents (universal + stack-specific briefs) →
-**(5)** dated report diffed against the previous one. 1–3 run in parallel.
+**(4)** deployed-posture probe → **(5)** parallel read-only review agents
+(universal + stack-specific briefs) → **(6)** dated report diffed against the
+previous one. Steps 1–4 are one `scan.py` call plus one `site_probe.py` call.
+
+## For agents / CI (start here)
+
+```
+python -I scan.py <repo-root> --out scan.json [--baseline prev-scan.json] [--fail-on HIGH]
+python -I selftest.py                # after any change to the toolkit itself
+```
+
+`scan.py` is the single entrypoint: it runs stack discovery plus all
+scanners and emits one unified JSON report (schema `hfs-scan/1`) on stdout —
+`{schema, generated, target, stack, summary, findings, suppressed, diff,
+errors}`; every finding has `source` (pattern|secret|dependency), `rule`,
+`severity` (CRITICAL|HIGH|MEDIUM|LOW), `file`, `line`, `title` and a stable
+`fingerprint` (line-number-independent, so unrelated edits don't churn it).
+
+- **Diffing runs**: pass the previous report via `--baseline` → the report
+  gains `diff.new` / `diff.resolved` / `diff.still_open` by fingerprint.
+- **Accepted risks**: put fingerprints in `<target>/.scanignore.json`
+  (`{"ignore": [{"fingerprint": "...", "reason": "..."}]}`) — they move to
+  `suppressed`, out of the summary and the `--fail-on` gate.
+- **Gating**: `--fail-on HIGH` exits 1 if any active finding is HIGH+.
+- **Offline**: `--no-network` skips the OSV query; `--discover-only` prints
+  just the stack JSON; `--md-out FILE` writes a markdown summary.
+- All output is advisory: verify reachability before acting on a finding.
 
 ## Tools
+
+### scan.py — one-shot orchestrator
+```
+python -I scan.py <repo-root> [--out F] [--baseline F] [--ignore-file F]
+                  [--no-network] [--fail-on LEVEL] [--discover-only] [--md-out F]
+```
+Stack discovery (languages, frameworks, manifests, Dockerfile base images,
+web configs, CI) + pattern_scan + secret_scan + osv_scan in subprocesses,
+merged into the unified JSON above. Scanner failures land in `errors` instead
+of killing the run.
 
 ### osv_scan.py — multi-ecosystem dependency CVE scan
 ```
@@ -48,16 +83,19 @@ local checkout.
 
 ### pattern_scan.py — heuristic code-level security scan
 ```
-python -I pattern_scan.py <repo-root> [--json] [--min-severity HIGH] [--rules]
+python -I pattern_scan.py <repo-root> [--json] [--min-severity HIGH]
+                          [--fail-on HIGH] [--rules]
 ```
-~35 rules over Python, PHP and JS/TS: spoofable client-IP headers, JWT/OAuth
-decoded-not-verified, SQL interpolation, XSS sinks (echo of request data,
-innerHTML, dangerouslySetInnerHTML without a sanitizer), command injection,
-insecure deserialization (pickle/yaml.load/unserialize), LFI/SSRF, disabled
-TLS verification, weak credential hashing, wildcard CORS, debug mode, eval.
-Reports `[SEVERITY] RULE file:line`, the offending line, and remediation
-advice; `--rules` lists the rule set. Skips vendored/minified code; tags
-findings in test paths.
+~45 rules over Python, PHP, JS/TS, Dockerfiles and nginx confs: spoofable
+client-IP headers, JWT/OAuth decoded-not-verified, SQL interpolation, XSS
+sinks (echo of request data, innerHTML, dangerouslySetInnerHTML without a
+sanitizer), command injection, insecure deserialization
+(pickle/yaml.load/unserialize), LFI/SSRF, open redirects, disabled TLS
+verification, weak credential hashing, wildcard CORS, debug mode, eval,
+curl-pipe-sh and baked-in secrets in Dockerfiles, legacy TLS/autoindex in
+nginx. Reports `[SEVERITY] RULE file:line`, the offending line, remediation
+advice and a stable fingerprint; `--rules` lists the rule set. Skips
+vendored/minified code; tags findings in test paths.
 
 ### secret_scan.py — committed-secrets scan
 ```
@@ -79,6 +117,26 @@ into `<helper>(X)` and inserts the helper's import (paren-aware; skips the
 file defining the helper). Defaults match the 2026-12-05 Bingeclock sweep
 (56 sites, 33 files); override `--helper`/`--import` for other codebases.
 Detection of remaining/other-shaped sites: pattern_scan.py's XFF rules.
+
+### site_probe.py — deployed-posture probe (read-only)
+```
+python -I site_probe.py <https://your-site> [--json]
+```
+**Only against sites you operate or are authorized to test.** About ten GET
+requests, no fuzzing: security headers (HSTS, CSP — flags Report-Only,
+nosniff, clickjacking, Referrer-/Permissions-Policy), cookie flags, CORS
+origin-reflection (with/without credentials), version disclosure, exposed
+`/.git/HEAD`, `/.git/config`, `/.env`, `/server-status`, and the
+http→https redirect. Covers what the repo can't show — the live config.
+
+### selftest.py — toolkit regression test
+```
+python -I selftest.py [--network]
+```
+Builds a fixture codebase seeded with every bug class the scanners must
+catch and asserts each tool finds it (plus fingerprints, baseline diffing,
+suppression, fail-on gating, placeholder filtering). Run after any change to
+the toolkit; `--network` adds a live OSV check against a known-vulnerable pin.
 
 ## Not scripts, but part of the loop
 - **Native auditors** where available: `npm audit --json`, `composer audit`,

@@ -334,6 +334,7 @@ def main():
                 "aliases": d.get("aliases", []),
                 "summary": d.get("summary") or (d.get("details") or "")[:200],
                 "severity": [s.get("score") for s in d.get("severity", [])],
+                "db_severity": (d.get("database_specific") or {}).get("severity"),
                 "fixed_versions": sorted(set(fixed)),
             })
         report.setdefault(label, {})[f"{name}=={ver}"] = advisories

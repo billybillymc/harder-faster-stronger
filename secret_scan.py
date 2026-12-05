@@ -12,6 +12,7 @@ placeholder filtering and an entropy floor to cut noise. Values are redacted
 in output. Heuristics only — verify before reporting onward, and remember a
 secret that was ever committed needs rotation, not just deletion.
 """
+import hashlib
 import json
 import math
 import re
@@ -150,7 +151,10 @@ def main():
     argv = sys.argv[1:]
     as_json = "--json" in argv
     walk_all = "--all" in argv
-    paths = [a for a in argv if not a.startswith("--")]
+    fail_on = None
+    if "--fail-on" in argv:
+        fail_on = argv[argv.index("--fail-on") + 1].upper()
+    paths = [a for a in argv if not a.startswith("--") and a != fail_on]
     if not paths:
         print(__doc__, file=sys.stderr)
         sys.exit(2)
@@ -179,6 +183,13 @@ def main():
 
     order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
     findings.sort(key=lambda f: (order[f["severity"]], f["file"], f["line"]))
+    seen = {}
+    for f in findings:
+        base = f"{f['rule']}|{f['file']}|{f['match']}"
+        seen[base] = seen.get(base, 0) + 1
+        if seen[base] > 1:
+            base += f"|{seen[base]}"
+        f["fingerprint"] = hashlib.sha1(base.encode()).hexdigest()[:12]
 
     if as_json:
         print(json.dumps(findings, indent=2))
@@ -188,6 +199,11 @@ def main():
             print(f"[{f['severity']}] {f['rule']} {f['file']}:{f['line']} {f['match']}{note}")
         print(f"\n# {seen_dirs_note} files scanned, {len(findings)} finding(s)", file=sys.stderr)
         print("# A secret ever committed needs rotation, not just removal.", file=sys.stderr)
+
+    if fail_on and any(
+        order[f["severity"]] <= order.get(fail_on, 0) for f in findings
+    ):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
