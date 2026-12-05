@@ -1,43 +1,121 @@
 ---
 name: vuln-review
-description: Security vulnerability review of the Bingeclock API (bingeclock-api), the live PHP website (bingeclock-web = GitLab website-v8) and the pre-launch SPA (bingeclock-2026) — dependency CVEs plus code-level security review. Produces a dated report. Use when asked to check Bingeclock for vulnerabilities or run the security review.
+description: Security vulnerability review of any codebase — multi-ecosystem dependency CVEs, automated pattern/secret scans, and code-level review by parallel agents. Produces a dated report diffed against the previous run. Use when asked to check a project for vulnerabilities or run the security review.
 ---
 
-# Bingeclock vulnerability review
+# Vulnerability review (any codebase)
 
-Review scope, in priority order:
-- `bingeclock-api/` — FastAPI/Python, the production API. **The local checkout is a stale side branch**: always `git fetch origin main` and review/fix a worktree of `origin/main` (`git worktree add <scratchpad>/api-main origin/main`), never the local tree.
-- `bingeclock-web/` — the **live** website (PHP + vanilla-JS bundles) at www.bingeclock.com; GitLab project `bingeclock/website-v8`. The local checkout tracks main — pull before reviewing.
-- `bingeclock-2026/` — the Vite/React SPA rebuild, **not deployed yet**; GitLab `bingeclock/bingeclock-2026` (no CI). Review before any launch; between launches a dependency audit is enough unless its code changed.
+Target: the path(s) the user names; otherwise the current repo. Several
+codebases (API + website + SPA, etc.) are reviewed in the same run, each
+in scope-priority order: production first, live-but-legacy second,
+pre-launch last.
 
-Reusable tools live in `C:\side\harder-faster-stronger` (osv_scan.py, etc. — see its README). Steps 1–3 are independent: run them in parallel.
+**Project notes first.** If a target contains `SECURITY-NOTES.md` (or the
+report directory from a previous run), read it before anything else. It holds
+the ground truth that keeps the loop honest: which checkout/branch is
+canonical (review `origin/main` in a fresh worktree if the local tree is
+stale), what is actually deployed, deploy mechanics (what merging triggers;
+whether pipelines may be run by hand), known accepted risks, and
+regression-check items from past findings. If none exists, reconstruct those
+facts by asking/inspecting, and write one at the end of the run.
+
+Tools live in `C:\side\harder-faster-stronger` (stdlib-only, run with
+`python -I`; see its README). Steps 1–3 are independent: run them in parallel.
+
+## 0. Stack discovery
+
+Identify per target: languages, frameworks, package manifests, entry points,
+Dockerfiles/base images, web-server configs (nginx/apache), CI config.
+This drives which scans, advisories and agent briefs apply.
 
 ## 1. Dependency CVE scan
 
-**Python (API):** `python -I osv_scan.py <requirements.txt from the main worktree>` — queries OSV.dev (PyPI ecosystem), fetches advisory details, prints JSON (packages → advisories, severity, fixed versions).
-
-**npm (SPA):** `npm audit --json` in `bingeclock-2026/`. Only react/react-dom/react-router-dom ship; the rest is dev tooling, report separately.
-
-**PHP site:** no composer manifest — its exposure is the PHP runtime (docker `php:8.3-fpm`, baked php.ini; see the 2026-10-21 hardening) and its JS, which has no package manifest either. Check the PHP image tag/digest against recent PHP CVEs.
+- `python -I osv_scan.py <target-root>` — auto-discovers manifests
+  (requirements/poetry/Pipfile, package-lock/yarn, composer.lock,
+  Gemfile.lock, go.mod, Cargo.lock) and queries OSV.dev across ecosystems.
+- Where the native auditor exists and the toolchain is installed, also run it
+  (`npm audit --json`, `composer audit`, `pip-audit`, `cargo audit`) — it sees
+  resolution context OSV queries don't. Separate production deps from dev
+  tooling in the report.
+- No manifest (plain PHP sites, vendored JS)? The exposure is the runtime and
+  the vendored files: note runtime image tags/digests (Dockerfile `FROM`) and
+  check them against recent CVEs; identify vendored libs by header comments
+  and check versions manually.
 
 ## 2. Latest-advisory web check
 
-Web search recent advisories the databases may lag on: FastAPI/Starlette, python-multipart, aiohttp, PyJWT, Pillow, urllib3/requests, mysql-connector/PyMySQL, redis-py, uvicorn/gunicorn; PHP 8.3; React/react-router/Vite; nginx; Node (pinned per the 2026-10 CVE work). Compare against the pinned versions. Note: deployed nginx/Node versions live on the box, not in the repos — flag for a server-side check rather than guessing.
+Web-search for advisories newer than the databases, for the stack actually
+found in step 0: web framework and HTTP/multipart/auth libraries, language
+runtime, JS framework + bundler, reverse proxy (nginx), Node, DB drivers,
+image/crypto libraries. Compare against pinned versions. Deployed runtime
+versions (nginx, Node, PHP) usually live on the server, not in the repo —
+flag them for a server-side check rather than guessing.
 
-## 3. Code-level security review
+## 3. Automated code scans
 
-Spawn parallel read-only review agents, one per codebase in scope:
+- `python -I pattern_scan.py <target-root>` — heuristic grep for the
+  recurring bug classes: spoofable X-Forwarded-For/client-IP trust, JWT/OAuth
+  credentials decoded without verification, SQL interpolation, XSS sinks,
+  command injection, insecure deserialization, SSRF, disabled TLS, weak
+  hashing, wildcard CORS, debug mode.
+- `python -I secret_scan.py <target-root>` — committed credentials
+  (key formats, connection strings, hardcoded assignments, .env files).
 
-**API (`api-main` worktree):** auth/JWT (mobile Bearer flow), SQL injection (values must be parameterized; identifiers allowlisted), authorization gaps (member data is never public — see the ratings lesson), SSRF, committed secrets, CORS, rate limits on wall-exempt routes. Rate limiting must key on `services/security.client_ip()` (CF-Connecting-IP), never raw X-Forwarded-For. `/login/oauth` must verify the signed Google credential — regression-check this every round.
+Treat output as leads: verify reachability before a finding goes in the
+report, and feed confirmed hot spots to the step-4 agents.
 
-**PHP site (`bingeclock-web`):** SQL injection in the PHP (mysqli/PDO usage), XSS (echo of user data without htmlspecialchars; the JS bundles' innerHTML usage), auth/session handling, file upload/include paths, secrets in config, the `extension/` and `src/js/` bundles.
+## 4. Code-level review agents
 
-**SPA (`bingeclock-2026/src`):** XSS (every dangerouslySetInnerHTML goes through the DOMPurify-allowlisted `Html` component; hrefs from API data go through `safeUrl()`), token handling, nginx.conf headers (CSP is Report-Only until tuned).
+Spawn parallel read-only review agents, one per codebase (or per layer of a
+large one). Every brief includes the universal checklist, plus the
+stack-specific angles below, plus any regression items from the project notes.
 
-Agents report file:line, severity, concrete exploit scenario; verify reachability before reporting; also list clean areas checked.
+**Universal checklist:**
+- **AuthN**: session/JWT handling; tokens and OAuth/OIDC credentials must be
+  signature-verified server-side before any claim is trusted (decoding is not
+  verifying); token storage and lifetime.
+- **AuthZ**: every endpoint returning or mutating user data checked for an
+  ownership/permission test — member data is private by default; absence of a
+  check is a finding even if "nobody would guess the URL".
+- **Injection**: SQL values parameterized, identifiers allowlisted; command,
+  header, and template injection.
+- **Client identity**: anything keyed on client IP (rate limits, bans,
+  allowlists) must use the trusted-proxy header via one audited helper, never
+  raw X-Forwarded-For. Check rate-limit *coverage* too: auth, signup,
+  password-reset and other abuse-prone routes.
+- **XSS**: every HTML sink traced to its data source; one shared sanitizer
+  path, not per-call-site discipline.
+- **SSRF** / file handling: user-influenced URLs, paths, uploads, includes.
+- **Secrets & config**: committed credentials, CORS, security headers/CSP,
+  cookie flags, debug modes, verbose errors.
 
-## 4. Report
+**Stack-specific angles:**
+- *Python API (FastAPI/Flask/Django)*: dependency wiring of auth middlewares,
+  wall/exempt route lists, pydantic validation gaps, `yaml.load`/pickle.
+- *PHP site*: mysqli/PDO usage, `echo` of request data without
+  `htmlspecialchars`, include/require paths, upload handling, session config,
+  the bundled/vendored JS (innerHTML usage).
+- *SPA (React/Vue)*: every `dangerouslySetInnerHTML`/`v-html` goes through one
+  sanitizer component (DOMPurify allowlist); hrefs from API data go through a
+  `safeUrl()`-style guard; token handling; server config headers (CSP —
+  note if Report-Only).
 
-Dated markdown report at `C:\bingeclock_whole\security-reports\vuln-report-YYYY-MM-DD.md`: executive summary, dependency CVEs, latest advisories vs pins, code findings by severity, prioritized fix list. **Diff against the newest previous report in that folder**: what's new, what's resolved, what's still open (its §6 remediation log is the baseline).
+Agents report file:line, severity, a concrete exploit scenario; verify
+reachability before reporting; also list clean areas checked.
 
-Report only — fixes are a separate decision. When fixing: website/client changes that the API depends on deploy first (e.g. the OAuth credential ordering); merge-to-main is what deploys api and website-v8; never run pipelines by hand.
+## 5. Report
+
+Dated markdown report at `<reports-dir>/vuln-report-YYYY-MM-DD.md` (reports
+dir per project notes; default `security-reports/` beside the targets):
+executive summary, dependency CVEs, latest advisories vs pins, code findings
+by severity, prioritized fix list. **Diff against the newest previous report
+in that folder**: what's new, what's resolved, what's still open (its
+remediation log is the baseline). Update `SECURITY-NOTES.md` with any new
+ground truth and regression-check items.
+
+Report only — fixes are a separate decision. When fixing: changes a consumer
+depends on deploy in dependency order (e.g. client-side change before the API
+starts enforcing); follow the project's deploy mechanics from the notes; never
+run pipelines by hand unless the notes say otherwise. Smoke-test dependency
+bumps before merging (install → import/boot the app with dummy secrets →
+probe the critical auth routes).
